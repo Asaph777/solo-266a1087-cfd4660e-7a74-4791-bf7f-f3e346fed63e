@@ -26,8 +26,8 @@ services:
       CREATE_TIMEOUT_SECONDS: "2"
       # Delay between delete retries after a simulated delete failure.
       DELETE_RETRY_DELAY_SECONDS: "1"
-      # Poll interval when a failover waits for capacity to free.
-      WAIT_POLL_SECONDS: "0.5"
+      # Drills waiting for capacity are resumed by capacity-release events
+      # (no timed zone re-selection), so there is no poll interval to tune.
       HOST: "0.0.0.0"
       PORT: "8000"
     healthcheck:

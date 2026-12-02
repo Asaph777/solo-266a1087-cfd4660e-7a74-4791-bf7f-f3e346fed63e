@@ -13,6 +13,16 @@ while a bound volume exists. Capacity is released exactly once, and only when
 
 A successful bind never moves the ledger: the same reservation becomes the
 occupancy of the bound PVC/volume.
+
+Waiting drills never poll. When no runnable zone has room, the drill's
+supervisor registers a :class:`CapacityWaiter` on every still-unattempted
+zone and parks on its ``asyncio.Event``. Capacity releases happen *inside*
+the store lock and call :meth:`Store._notify_capacity_freed`, which sets the
+events of exactly the waiters that can make progress — the released zone is
+in the drill's runnable list, that zone has not been tried yet, and the
+zone's remaining balance can now fit the PVC. Registering a waiter and
+checking for room happen under the same lock, so a release that lands while a
+drill is entering the waiting state cannot be lost.
 """
 
 from __future__ import annotations
@@ -46,6 +56,23 @@ class CapacityError(RuntimeError):
 
 class DrillStateConflict(RuntimeError):
     """A transition is not legal for the drill's current state."""
+
+
+@dataclass
+class CapacityWaiter:
+    """A supervisor parked until some not-yet-tried runnable zone can fit
+    this drill's PVC. One waiter exists per waiting drill.
+
+    ``event`` is replaced with a fresh one every time the supervisor parks
+    again (a wake-up that still did not yield room), which keeps a stale
+    ``set()`` from making the next park return immediately.
+    """
+
+    drill_id: str
+    size_gib: int
+    zones: list[str]
+    epoch: int
+    event: asyncio.Event = field(default_factory=asyncio.Event)
 
 
 @dataclass
@@ -165,6 +192,11 @@ class Store:
         self.lock = asyncio.Lock()
         self._tasks: set[asyncio.Task] = set()
         self._name_counter = 0
+        # Event-driven capacity wait registry (drill_id -> CapacityWaiter).
+        self._capacity_waiters: dict[str, CapacityWaiter] = {}
+        # Bumped on every reset; waiters created under an old epoch can never
+        # be woken by capacity released in a later generation.
+        self._epoch: int = 0
 
     # ------------------------------------------------------------- task registry
     def spawn(self, coro) -> asyncio.Task:
@@ -343,6 +375,65 @@ class Store:
             )
             return attempt
 
+    # -------------------------------------------------- capacity wait registry
+    async def register_capacity_waiter(self, drill_id: str) -> CapacityWaiter:
+        """Park a drill's supervisor until a usable zone frees up.
+
+        Callers must have already established that no not-yet-tried runnable
+        zone currently has room. The eligibility predicate (zone in runnable
+        list, not tried, room for the PVC) is re-evaluated atomically with the
+        registration, so a capacity release interleaved with entering the
+        waiting state sets the event instead of being lost.
+        """
+        async with self.lock:
+            drill = self.get_drill(drill_id)
+            tried = {a.zone for a in drill.attempts}
+            zones = [z for z in drill.zones if z not in tried and z in self.zones]
+            waiter = CapacityWaiter(
+                drill_id=drill_id,
+                size_gib=drill.size_gib,
+                zones=zones,
+                epoch=self._epoch,
+            )
+            self._capacity_waiters[drill_id] = waiter
+            for zone_name in zones:
+                if self._zone_fits_locked(zone_name, drill.size_gib):
+                    # A release landed before/during registration: wake now.
+                    waiter.event.set()
+                    break
+            return waiter
+
+    async def unregister_capacity_waiter(self, drill_id: str) -> None:
+        async with self.lock:
+            self._capacity_waiters.pop(drill_id, None)
+
+    def _zone_fits_locked(self, zone_name: str, size_gib: int) -> bool:
+        zone = self.zones.get(zone_name)
+        return zone is not None and zone.held_gib + size_gib <= zone.capacity_gib
+
+    def _notify_capacity_freed(self, zone_name: str) -> list[str]:
+        """Wake waiters that the freed zone can actually serve.
+
+        Only waiters meeting all three conditions are signalled:
+
+        * the zone is in the drill's submitted runnable-zone list;
+        * the drill has not started an attempt in that zone yet;
+        * the zone's remaining balance fits the drill's PVC.
+
+        Called while ``self.lock`` is held. Returns the woken drill ids
+        (mainly for logging/tests).
+        """
+        zone = self.zones[zone_name]
+        woken: list[str] = []
+        for drill_id, waiter in self._capacity_waiters.items():
+            if zone_name not in waiter.zones:
+                continue
+            if zone.held_gib + waiter.size_gib > zone.capacity_gib:
+                continue
+            waiter.event.set()
+            woken.append(drill_id)
+        return woken
+
     # ------------------------------------------------------------- transitions
     async def mark_timeout(self, drill_id: str, attempt_id: str) -> None:
         async with self.lock:
@@ -499,15 +590,24 @@ class Store:
             drill = self.get_drill(drill_id)
             drill.status = "waiting_capacity"
             drill.touch()
-            drill.log("waiting_for_capacity", {"reason": reason})
+            drill.log(
+                "waiting_for_capacity",
+                {
+                    "reason": reason,
+                    "note": "parked until a capacity release wakes this drill; no polling",
+                },
+            )
 
-    async def mark_provisioning(self, drill_id: str) -> None:
+    async def mark_provisioning(self, drill_id: str, zone_name: str | None = None) -> None:
         async with self.lock:
             drill = self.get_drill(drill_id)
             if drill.status == "waiting_capacity":
                 drill.status = "provisioning"
                 drill.touch()
-                drill.log("capacity_available_resuming", {})
+                drill.log(
+                    "capacity_available_resuming",
+                    {"woken_by_zone": zone_name},
+                )
 
     async def mark_failed(self, drill_id: str, reason: str) -> None:
         async with self.lock:
@@ -604,11 +704,23 @@ class Store:
         if detail:
             payload.update(detail)
         drill.log(event, payload)
+        # Event-driven resume: wake exactly the waiting drills this release
+        # can serve (runnable zone, not yet tried, PVC fits the new balance).
+        woken = self._notify_capacity_freed(attempt.zone)
+        if woken:
+            drill.log(
+                "capacity_release_woke_waiters",
+                {"zone": attempt.zone, "woken_drill_ids": list(woken)},
+            )
 
     # ------------------------------------------------------------------- reset
     async def reset(self) -> None:
         await self.cancel_background_tasks()
         async with self.lock:
+            # New generation: old waiters (their tasks are cancelled above)
+            # can never be resumed by capacity returned after the reset.
+            self._epoch += 1
+            self._capacity_waiters.clear()
             self.drills.clear()
             self._name_counter = 0
             for zone in self.zones.values():

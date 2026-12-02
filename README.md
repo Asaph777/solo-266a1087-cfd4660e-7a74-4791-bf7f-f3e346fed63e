@@ -11,7 +11,9 @@
 
 服务自带 `/control` 控制面，可以用 API 请求**手动决定每一次本地建盘、删卷的结果**
 （建成 / 失败 / 迟到建成 / 删除失败重试 / 删除成功），并附 `scripts/demo.sh` 一键演示
-和 `scripts/selftest.py` 端到端自测（54 项断言）。
+（含“删卷重试成功后，小 PVC 接续、大 PVC 继续等”的事件驱动接续幕）和两套自测：
+`scripts/selftest.py` 端到端 HTTP 自测（78 项断言）与
+`scripts/test_capacity_events.py` 进程内确定性事件自测（63 项断言）。
 
 ---
 
@@ -29,6 +31,7 @@ bash scripts/demo.sh
 
 Compose 为演示设置了两个各 **20 GiB** 的可用区、默认建盘超时 2s、删卷重试间隔 1s
 （见 `docker-compose.yml` 的环境变量；可用 `DRILL_PORT=8010 docker compose up` 改端口）。
+等待容量的演练由**容量归还事件**接续，不存在轮询间隔需要调参。
 
 没有 Docker 时也可以直接用 Python 运行（已在 Python 3.11 + FastAPI 0.165 验证）：
 
@@ -107,10 +110,39 @@ zone.held_gib == Σ size(attempt where attempt.capacity_held == True)
 4. `timeout` → 置 `timed_out`，**为旧 Attempt 单独 arm 一个永不超时的
    `watch_superseded_attempt`**，然后立即在另一个有余量的区起新 Attempt；
 5. 若所有提交的区都已尝试完仍未成功，Drill 置 `failed`（旧尝试的后台清理继续，
-   容量按规则归还）；若还有未尝试区但当前没容量，则进入 `waiting_capacity` 轮询等待。
+   容量按规则归还）；若还有未尝试区但当前没容量，则进入 `waiting_capacity`
+   并由容量归还事件接续（见 2.4，不再定时重新选区）；
 
 旧 Attempt 的 watcher 等到云操作终态：失败则释放旧区容量；成功（迟到卷）则自动
 `DeleteVolume`（带失败重试），删除确认后才把旧 Attempt 置 `cleaned` 并归还旧区容量。
+
+### 2.4 等待容量：事件驱动接续（取消定时选区）
+
+当一个演练还有**未尝试的可运行区**、但这些区当前都放不下它的 PVC 时，演练进入
+`waiting_capacity`。旧实现会按固定间隔反复重新选区（轮询）；现改为**纯事件驱动**：
+
+1. supervisor 在 Store 锁内登记一个 `CapacityWaiter`（记录仍可尝试的区与 PVC 大小），
+   然后停在该 waiter 的 `asyncio.Event` 上，**不再发起任何定时选区**；
+2. 容量只在两处归还——建盘 op 被确认 `failed`（确认没建成）、或删卷 op 被确认
+   `deleted`——二者都在**同一把 Store 锁内**调 `_notify_capacity_freed`；
+3. 一次归还只唤醒**确实能用这笔容量**的等待演练，三个条件同时满足：
+   - 归还容量的区在该演练提交的**可运行区列表**中；
+   - 该区该演练**此前没有尝试过**（已尝试的区不会被重复选择）；
+   - 归还后的**剩余余额放得下它的 PVC**（`held + size ≤ capacity`）。
+4. 被唤醒后仍通过加锁的 `start_failover` 按**发起时的实际余额**占额：若余额已被并发
+   的新申请先占用，该演练重新登记 waiter 继续等。因此与新申请并发也**不会超配**；
+5. **登记 waiter 与“是否已有空位”的判定在同一把锁内原子完成**：即使容量恰好在演练
+   进入等待的同一刻归还，事件也不会丢失，登记时会立即看到空位并唤醒；
+6. 一笔归还余量足够时，**可以一次接续多笔等待演练**（每个 waiter 被唤醒后各自重新
+   校验余额、依次占额，直到余额不足为止）；
+7. 删卷 op 失败后的重试期间**不归还容量**，因此不会产生唤醒；只有重试的新删卷 op
+   确认 `deleted` 后才归还并触发接续；
+8. `/control/reset` 会取消全部后台任务、清空 waiter 登记表并递增 **epoch**。旧一代
+   waiter 上的事件不会被新一代的容量归还设置，旧等待项不可能被“复活”。
+
+相关历史事件：`waiting_for_capacity` →（容量归还）→ `capacity_available_resuming`
+（detail 中带 `woken_by_zone`），归还动作还会在释放者的 history 里记录
+`capacity_release_woke_waiters` 及被唤醒的 drill 列表。
 
 ---
 
@@ -272,6 +304,19 @@ curl -X PUT $B/control/policy -H 'Content-Type: application/json' \
   不超配”。Phase 3 还验证删卷 pending 期间同区新申请被受理、删卷失败重试期间容量
   不释放、删除确认后才释放。
 
+新增的 Phase 7/8 与 `scripts/test_capacity_events.py` 专门覆盖事件驱动接续：
+
+- **Phase 7（HTTP）**：占满 `az-a`，小 PVC(8GiB) 与大 PVC(15GiB) 从 `az-b` 入场后
+  建盘失败进入等待；删卷先失败（两者都不唤醒、容量仍占），重试成功只归还 10GiB →
+  小 PVC 立即以 `reason=capacity_freed` 在 `az-a` 接续，大 PVC 继续等待；再归还一笔
+  后大 PVC 才接续，全程台账不超配；
+- **Phase 8（HTTP）**：一次删卷确认同时唤醒多个等待者并依次占额到恰好顶格；
+  `/control/reset` 后旧等待项 404，新一代容量归还不会产生任何“僵尸唤醒”；
+- **进程内事件自测（63 项）**：确定性地构造“容量在进入等待的同一刻归还”的两种交错
+  顺序（各重复 20 次）、只唤醒符合三条件的等待者、余量不足不唤醒、单笔归还接续多笔、
+  与新申请并发不超配、reset epoch 隔离，以及“停放期间 `start_failover` 零调用”
+  （证明定时选区已取消）。
+
 ---
 
 ## 6. 配置项（环境变量）
@@ -281,8 +326,9 @@ curl -X PUT $B/control/policy -H 'Content-Type: application/json' \
 | `ZONE_CAPACITIES` | `{"az-a": 100, "az-b": 100}` | 两区容量（GiB），JSON 对象或 `az-a:20,az-b:20` |
 | `CREATE_TIMEOUT_SECONDS` | `2` | 建盘等待默认超时；请求体 `create_timeout_seconds` 可覆盖（0.2–300） |
 | `DELETE_RETRY_DELAY_SECONDS` | `1` | 删卷失败后重试间隔 |
-| `WAIT_POLL_SECONDS` | `0.5` | 无候选区时等待容量释放的轮询间隔 |
 | `HOST` / `PORT` | `0.0.0.0` / `8000` | uvicorn 监听 |
+
+> 已移除旧的 `WAIT_POLL_SECONDS`：等待容量的演练改为事件唤醒，没有轮询循环。
 
 ---
 
@@ -299,52 +345,48 @@ CreateVolume 轮询、超时换区与孤儿卷 GC；`app/simcloud.py` 的 contro
 
 ## 8. 交付核对（本次实际执行）
 
-**已完成并落入仓库：**
+**本次改动（事件驱动容量接续，取消定时选区）：**
 
-- 完整 FastAPI 服务（`app/`：config / schemas / simcloud 假云 / store 台账与状态机 /
-  provisioner 编排与迟到卷 watcher / scenario 脚本 / api / main），OpenAPI 14 条路径、
-  `/docs` 可用；
-- 两个容量上限可用区，提交即占容量；锁内原子选区+记账，并发不超配；
-- 超时换区到另一有余量的可运行区；只绑定新 Attempt 建成的卷，返回 `volume_id` 与
-  `bound_zone`；
-- 旧 Attempt 迟到建成卷自动删除（失败重试），确认未建成（create failed）或删除成功后
-  才归还旧区容量；
-- 建盘/删卷期间同区有余量可继续受理；`DELETE /drills/{id}` 绑定卷删除链路；
-- `/control` 全套结果控制端点 + 自动策略 + 一键脚本场景 + reset/snapshot；
-- `Dockerfile`、`docker-compose.yml`、`.dockerignore`、`requirements.txt`；
-- `scripts/demo.sh`（curl 引导演示）、`scripts/jsonpath.py`、
-  `scripts/selftest.py`（54 项断言，stdlib HTTP 客户端，支持 `--spawn` / `--base-url`）；
-- `examples/k8s-statefulset.yaml` 与本 README。
+- `app/store.py`：新增 `CapacityWaiter` 与等待登记表 `_capacity_waiters`、
+  `register/unregister_capacity_waiter`、`_notify_capacity_freed`；容量归还点
+  （`_release_capacity_locked`，即建盘确认失败 / 删卷确认成功的统一出口）在锁内
+  按“可运行区包含该区 + 未尝试过 + 余额放得下 PVC”三条件精准唤醒；`reset()`
+  递增 epoch 并清空登记表，旧等待项不可被新一代归还唤醒；
+- `app/provisioner.py`：`_wait_for_candidate` 由 `asyncio.sleep` 轮询改为在
+  waiter 事件上停放，每轮在锁内重新登记（事件丢失免疫），占额仍走加锁的
+  `start_failover`，正确传播 `CancelledError`；
+- `app/config.py` / `docker-compose.yml` / `app/api.py`：移除 `WAIT_POLL_SECONDS`
+  及快照中的对应字段，snapshot 改报 `capacity_wait_mode`；
+- `scripts/demo.sh`：新增 Act 3，完整 API 演示“删卷失败→重试成功→小 PVC 接续、
+  大 PVC 继续等→再归还后大 PVC 接续”；
+- `scripts/selftest.py`：新增 Phase 7/8（54 → 78 项断言），移除 spawn 环境里的
+  `WAIT_POLL_SECONDS`；
+- 新增 `scripts/test_capacity_events.py`：63 项进程内确定性断言，专门覆盖进入等待与
+  容量归还的交错、唤醒三条件、一笔多接续、并发不超配、reset epoch、无轮询。
 
 **已验证（在本沙箱内真实运行）：**
 
-- `python3 -m compileall` 与全部脚本编译通过；Compose/YAML 与 K8s 示例 YAML 解析通过；
+- `python3 -m compileall` 与全部脚本编译通过；`docker compose config` 渲染通过、
+  Compose/K8s YAML 解析通过、`bash -n demo.sh` 通过；
 - 用与 Compose 相同的环境（`ZONE_CAPACITIES={"az-a":20,"az-b":20}`、超时 2s、
   删卷重试 1s）直接以 `uvicorn app.main:app` 启动在 127.0.0.1:8000，
-  `bash scripts/demo.sh` 退出码 0，完整跑完换区→绑 az-b 新卷
-  （`vol-055ae9b85919 @ az-b`）→旧 az-a 卷迟到→自动删→`az-a held=0`、
-  `az-b held=10`，以及删卷失败→新 dop 重试→删除成功；
-- `python3 scripts/selftest.py --spawn`（自启 30GiB 双区临时服务）：
-  **54 passed, 0 failed**，其中 Phase 2 即题目要求的“换区后旧卷迟到”精确断言
-  （含容量在删除确认前后的取值、卷状态、绑定不回退、history 顺序）；
-- `python3 scripts/selftest.py --base-url http://127.0.0.1:8000`
-  （对 Compose 配置的 20GiB 服务）：同样 **54 passed, 0 failed**；
-- 并发Phase 实测 5 并发（30GiB）恰好 3 受理/2 个 409，4 并发（20GiB）恰好
-  2 受理/2 个 409，结束时 `held == capacity`；
-- 服务日志中无 traceback（仅有预期的 `LATE volume ...` WARNING）。
+  `bash scripts/demo.sh` 退出码 0，三幕全部成功（含 Act 3 事件接续各断言）；
+- `python3 scripts/selftest.py --spawn`（30GiB 双区临时服务）：
+  **78 passed, 0 failed**；`scripts/test_capacity_events.py`：**63 passed, 0 failed**；
+- 服务日志中无 traceback。
 
 **未完成 / 本环境限制（如实说明）：**
 
-- 本沙箱**没有 `docker` / `docker compose` 可执行文件，也没有 Docker daemon/socket**，
-  因此未能在此处实际执行 `docker compose up --build` 验证镜像构建与容器启动；
-  已用同版本依赖（fastapi 0.165.0 / uvicorn 0.55.0 / pydantic 2.14.4，与
-  `requirements.txt` 钉版一致）在宿主机直接运行等价 CMD 验证，Compose YAML 已通过
-  解析校验。在有 Docker 的机器上按第 1 节操作即可；若构建时拉取 PyPI 包失败，
-  可把 `requirements.txt` 版本放宽或配置内网镜像。
+- 本沙箱**没有 Docker daemon，也无 root / fuse / slirp 等 rootless 依赖**，因此
+  `docker compose up --build` 的镜像构建与容器启动未能在此处实际执行；已下载静态
+  docker CLI + compose 插件并通过 `docker compose config` 校验编排文件，且用同版本
+  依赖（fastapi 0.165.0 / uvicorn 0.55.0 / pydantic 2.14.4，与 `requirements.txt`
+  钉版一致）在宿主机直接运行等价 CMD 完成全部功能验证。在有 Docker 的机器上按
+  第 1 节操作即可；若构建时拉取 PyPI 包失败，可放宽 `requirements.txt` 版本或配内网镜像。
 - 这是**进程内模拟**，没有对接真实 Kubernetes API / 云盘；K8s 清单仅为映射示例，
   未在集群中 apply。
 - 状态保存在内存，`/control/reset` 或重启即清空（演练 API 的预期行为）；
-  未做鉴权/多副本（后台任务与台账依赖单进程 asyncio 锁；Compose 也只部署一个副本）。
+  未做鉴权/多副本（后台任务、事件与台账依赖单进程 asyncio 锁；Compose 也只部署一个副本）。
 
 **复现实验的最短命令：**
 
@@ -352,8 +394,8 @@ CreateVolume 轮询、超时换区与孤儿卷 GC；`app/simcloud.py` 的 contro
 # 终端 A（有 Docker 时）
 docker compose up --build
 # 终端 B
-bash scripts/demo.sh
-python3 scripts/selftest.py --base-url http://127.0.0.1:8000
+bash scripts/demo.sh                                              # 含 Act 3 事件接续
+python3 scripts/selftest.py --base-url http://127.0.0.1:8000     # 78 项 HTTP 断言
 ```
 
 无 Docker 时（两个终端）：
@@ -365,9 +407,10 @@ ZONE_CAPACITIES='{"az-a": 20, "az-b": 20}' \
 CREATE_TIMEOUT_SECONDS=2 DELETE_RETRY_DELAY_SECONDS=1 \
   python3 -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 
-# 终端 B：演示与自测
+# 终端 B：演示与两套自测
 bash scripts/demo.sh                                              # 默认 BASE_URL=http://127.0.0.1:8000
 python3 scripts/selftest.py --base-url http://127.0.0.1:8000
+python3 scripts/test_capacity_events.py                          # 63 项进程内事件断言
 # 或完全自包含、自动启停临时服务：
 python3 scripts/selftest.py --spawn
 ```

@@ -214,6 +214,100 @@ wait_drill_status "$DID2" deleted 10
 A_HELD2="$(zone_held 0)"
 [ "$A_HELD2" = "0" ] && ok "drill deleted and az-a capacity fully returned (held=0)" || { echo "az-a held=$A_HELD2 expected 0" >&2; exit 1; }
 
+# ---------------------------------------------------------------- Act 3
+say "Act 3 — 容量归还事件接续：删卷重试成功后小 PVC 接续、大 PVC 继续等"
+note "本幕独立演示事件驱动接续，先重置前两幕的演练与台账（后台任务一并取消）。"
+api POST /control/reset >/dev/null
+note "等待中的演练不再定时选区；只有容量归还（建盘确认失败 / 删卷确认成功）才会"
+note "唤醒它们，而且只唤醒“该归还区在可运行区列表中、此前没试过、余量放得下 PVC”的演练。"
+note "compose 每区 20 GiB：az-a 先用 holder(10)+anchor(10) 占满；az-b 作为等待演练的入口区。"
+
+# 3.1 占满 az-a：holder 随后删除（先失败再重试成功，只归还 10 GiB），anchor 保留。
+api POST /api/v1/drills '{"name":"demo-event-holder","zones":["az-a"],"size_gib":10,"create_timeout_seconds":30}' > "$TMP_DIR/holder.json"
+HOLDER="$(jp "$TMP_DIR/holder.json" drill.drill_id)"
+HOP="$(jp "$TMP_DIR/holder.json" drill.attempts[0].create_op_id)"
+api POST "/control/create-ops/$HOP/resolve" '{"outcome":"created"}' >/dev/null
+wait_drill_status "$HOLDER" bound 10
+
+api POST /api/v1/drills '{"name":"demo-event-anchor","zones":["az-a"],"size_gib":10,"create_timeout_seconds":30}' > "$TMP_DIR/anchor.json"
+ANCHOR="$(jp "$TMP_DIR/anchor.json" drill.drill_id)"
+AOP="$(jp "$TMP_DIR/anchor.json" drill.attempts[0].create_op_id)"
+api POST "/control/create-ops/$AOP/resolve" '{"outcome":"created"}' >/dev/null
+wait_drill_status "$ANCHOR" bound 10
+api GET /api/v1/zones | pretty
+ok "az-a held=$(zone_held 0) GiB — 已被 holder+anchor 占满 20 GiB"
+
+# 3.2 两个等待演练从 az-b 入场，建盘确认失败后停在 waiting_capacity，等 az-a。
+api POST /api/v1/drills '{"name":"demo-small-pvc","zones":["az-b","az-a"],"size_gib":8,"create_timeout_seconds":30}' > "$TMP_DIR/small.json"
+SMALL="$(jp "$TMP_DIR/small.json" drill.drill_id)"
+SOP="$(jp "$TMP_DIR/small.json" drill.attempts[0].create_op_id)"
+api POST "/control/create-ops/$SOP/resolve" '{"outcome":"failed","error":"simulated create failure"}' >/dev/null
+wait_drill_status "$SMALL" waiting_capacity 10
+ok "小 PVC(8GiB) 建盘失败后进入 waiting_capacity，等待 az-a 容量归还"
+
+api POST /api/v1/drills '{"name":"demo-big-pvc","zones":["az-b","az-a"],"size_gib":15,"create_timeout_seconds":30}' > "$TMP_DIR/big.json"
+BIG="$(jp "$TMP_DIR/big.json" drill.drill_id)"
+BOP="$(jp "$TMP_DIR/big.json" drill.attempts[0].create_op_id)"
+api POST "/control/create-ops/$BOP/resolve" '{"outcome":"failed","error":"simulated create failure"}' >/dev/null
+wait_drill_status "$BIG" waiting_capacity 10
+ok "大 PVC(15GiB) 同样 waiting_capacity；az-b 已释放，az-a 仍满（15 > 10 余量也放不下）"
+
+# 3.3 删除 holder：第一次删卷失败（容量不归还，谁都不唤醒），重试成功才归还 10 GiB。
+api DELETE "/api/v1/drills/$HOLDER" > "$TMP_DIR/hdel.json"
+DOP3="$(jp "$TMP_DIR/hdel.json" drill.attempts[0].delete_op_ids[-1])"
+api POST "/control/delete-ops/$DOP3/resolve" '{"outcome":"failed","error":"simulated DeleteVolume 500"}' >/dev/null
+note "首次删卷失败：等待重试，az-a 仍占 20 GiB，两个等待演练都不会被唤醒。"
+sleep 1
+api GET "/api/v1/drills/$SMALL" > "$TMP_DIR/small-poll.json"
+api GET "/api/v1/drills/$BIG" > "$TMP_DIR/big-poll.json"
+[ "$(jp "$TMP_DIR/small-poll.json" drill.status)" = "waiting_capacity" ] \
+  && ok "删卷失败重试期间小 PVC 仍在等待（容量仍占用）"
+[ "$(jp "$TMP_DIR/big-poll.json" drill.status)" = "waiting_capacity" ] \
+  && ok "删卷失败重试期间大 PVC 仍在等待（容量仍占用）"
+
+DOP4=""
+for _ in $(seq 1 100); do
+  api GET "/api/v1/drills/$HOLDER" > "$TMP_DIR/holder-poll.json"
+  CUR="$(jp "$TMP_DIR/holder-poll.json" drill.attempts[0].delete_op_ids[-1] 2>/dev/null || true)"
+  if [ -n "$CUR" ] && [ "$CUR" != "$DOP3" ]; then DOP4="$CUR"; break; fi
+  sleep 0.1
+done
+[ -n "$DOP4" ] && ok "删卷重试产生新 delete op=$DOP4（旧失败 op 保留审计）" || { echo "retry op missing" >&2; exit 1; }
+api POST "/control/delete-ops/$DOP4/resolve" '{"outcome":"deleted"}' >/dev/null
+wait_drill_status "$HOLDER" deleted 10
+
+# 3.4 归还 10 GiB：小 PVC(8) 放得下 -> 立即在 az-a 接续；大 PVC(15) 放不下 -> 继续等。
+for _ in $(seq 1 100); do
+  api GET "/api/v1/drills/$SMALL" > "$TMP_DIR/small-poll.json"
+  ST="$(jp "$TMP_DIR/small-poll.json" drill.status)"
+  [ "$ST" != "waiting_capacity" ] && break
+  sleep 0.05
+done
+api GET "/api/v1/drills/$SMALL" | pretty
+ok "小 PVC 被容量归还事件唤醒，在 az-a 发起新 attempt（reason=capacity_freed）"
+sleep 1
+api GET "/api/v1/drills/$BIG" > "$TMP_DIR/big-poll.json"
+BIG_ST="$(jp "$TMP_DIR/big-poll.json" drill.status)"
+[ "$BIG_ST" = "waiting_capacity" ] && ok "大 PVC 继续等待：归还后 az-a 余量 10 GiB 放不下 15 GiB PVC" \
+  || { echo "big drill unexpectedly $BIG_ST" >&2; exit 1; }
+api GET /api/v1/zones | pretty
+ok "az-a held=$(zone_held 0) GiB = anchor 10 + 小 PVC 预留 8（未超配）"
+
+# 3.5 再删除 anchor 归还 10 GiB，累计余量终于满足大 PVC -> 大 PVC 接续。
+api DELETE "/api/v1/drills/$ANCHOR" > "$TMP_DIR/adel.json"
+DOP5="$(jp "$TMP_DIR/adel.json" drill.attempts[0].delete_op_ids[-1])"
+api POST "/control/delete-ops/$DOP5/resolve" '{"outcome":"deleted"}' >/dev/null
+wait_drill_status "$ANCHOR" deleted 10
+for _ in $(seq 1 100); do
+  api GET "/api/v1/drills/$BIG" > "$TMP_DIR/big-poll.json"
+  ST="$(jp "$TMP_DIR/big-poll.json" drill.status)"
+  [ "$ST" != "waiting_capacity" ] && break
+  sleep 0.05
+done
+api GET "/api/v1/drills/$BIG" | pretty
+ok "大 PVC 在累计容量足够后也被唤醒并在 az-a 接续（单次归还可接续多笔，见 selftest Phase 8）"
+api GET /api/v1/zones | pretty
+
 say "Demo complete. Try these knobs yourself:"
 cat <<'EOF'
   # Make the NEXT create auto-succeed after 0.2s (no manual resolve needed):
@@ -225,6 +319,7 @@ cat <<'EOF'
     -H 'Content-Type: application/json' \
     -d '{"size_gib":10,"create_timeout_seconds":1.0,"late_success_delay_seconds":2.2}'
 
-  # Full automated assertions (47+ checks, spawns its own server):
+  # Full automated assertions (78 HTTP checks + 63 in-process event checks):
   python3 scripts/selftest.py --spawn
+  PYTHONPATH=. python3 scripts/test_capacity_events.py
 EOF

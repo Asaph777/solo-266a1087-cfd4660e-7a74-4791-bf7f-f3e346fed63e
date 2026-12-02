@@ -195,7 +195,7 @@ async def snapshot(request: Request) -> dict:
             "zone_capacities": rt.settings.zone_capacities,
             "create_timeout_seconds": rt.settings.create_timeout_seconds,
             "delete_retry_delay_seconds": rt.settings.delete_retry_delay_seconds,
-            "wait_poll_seconds": rt.settings.wait_poll_seconds,
+            "capacity_wait_mode": "event-driven (no polling)",
         },
         "policy": rt.cloud.policy_dict(),
         "zones": rt.store.zone_snapshot(),

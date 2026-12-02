@@ -14,6 +14,13 @@ cloud operation: if the old create later resolves as ``created`` (the late
 build), the watcher deletes the orphan volume with retries and only releases
 the old zone's capacity after delete is confirmed. If the operation resolves
 as ``failed``, capacity is released immediately (nothing was built).
+
+When no runnable zone currently has room, the supervisor does not poll: it
+registers a capacity waiter (see :mod:`app.store`) and parks on an
+``asyncio.Event``. Capacity is released only on a confirmed create failure or
+a confirmed delete; each release wakes precisely the waiters that the freed
+zone can serve, so waiting drills resume immediately — including a release
+that lands in the same instant the drill enters the waiting state.
 """
 
 from __future__ import annotations
@@ -72,15 +79,15 @@ async def _failover_or_wait(
         await store.mark_failed(drill_id, EXHAUSTED_REASON)
         return "failed", None
 
-    # Unattempted zones exist but none currently has room: wait for capacity
-    # to free (e.g. a delete completing in another drill).
+    # Unattempted zones exist but none currently has room: park until a
+    # capacity release wakes this drill (event-driven, no timed re-selection).
     await store.mark_waiting_capacity(
         drill_id, f"{reason} 后没有有余量的未尝试可运行区，等待容量释放"
     )
     nxt = await _wait_for_candidate(rt, drill_id)
     if nxt is None:
         return "stopped", None
-    await store.mark_provisioning(drill_id)
+    await store.mark_provisioning(drill_id, nxt.zone)
     return "next", nxt
 
 
@@ -146,14 +153,43 @@ async def run_supervisor(rt: Runtime, drill_id: str) -> None:
 
 
 async def _wait_for_candidate(rt: Runtime, drill_id: str) -> Attempt | None:
+    """Park until a capacity release makes a not-yet-tried runnable zone
+    fit this drill's PVC, then reserve the next attempt there.
+
+    Each loop registers a *fresh* waiter inside the store lock. Registration
+    re-evaluates the eligibility predicate atomically, so a release
+    interleaved with entering (or re-entering) the wait cannot be missed.
+    A wake-up only means *some* release happened: the actual reservation is
+    made through the locked ``start_failover`` path against the current
+    balance, and a concurrent new application that consumes the room first
+    simply makes this drill park again. Spurious/raced wake-ups are safe.
+    """
+    store = rt.store
     while True:
-        drill = rt.store.get_drill(drill_id)
-        if drill.status == "cancelled":
-            return None
-        nxt = await rt.store.start_failover(drill_id, reason="capacity_freed")
+        waiter = await store.register_capacity_waiter(drill_id)
+        # Re-check under the same generation: the store may already have set
+        # the event because room appeared before/during registration.
+        nxt = await store.start_failover(drill_id, reason="capacity_freed")
         if nxt is not None:
+            await store.unregister_capacity_waiter(drill_id)
             return nxt
-        await asyncio.sleep(rt.settings.wait_poll_seconds)
+        try:
+            await waiter.event.wait()
+        except asyncio.CancelledError:
+            # reset() cancels this supervisor; make sure the stale waiter is
+            # dropped and the cancellation propagates (a ``return`` in
+            # ``finally`` would swallow it, so handle it explicitly).
+            await store.unregister_capacity_waiter(drill_id)
+            raise
+        if store._epoch != waiter.epoch:  # noqa: SLF001 - reset generation guard
+            await store.unregister_capacity_waiter(drill_id)
+            return None
+        # Woken: try to reserve against the actual current balance. If the
+        # room went elsewhere, loop and register a brand-new waiter/event.
+        nxt = await store.start_failover(drill_id, reason="capacity_freed")
+        if nxt is not None:
+            await store.unregister_capacity_waiter(drill_id)
+            return nxt
 
 
 async def watch_superseded_attempt(

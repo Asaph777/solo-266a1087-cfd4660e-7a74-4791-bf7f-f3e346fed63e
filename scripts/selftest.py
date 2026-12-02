@@ -103,7 +103,6 @@ def spawn_server(port: int, log_path: Path):
             "ZONE_CAPACITIES": '{"az-a": 30, "az-b": 30}',
             "CREATE_TIMEOUT_SECONDS": "1.5",
             "DELETE_RETRY_DELAY_SECONDS": "0.2",
-            "WAIT_POLL_SECONDS": "0.1",
             "PYTHONPATH": str(ROOT) + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else ""),
         }
     )
@@ -480,6 +479,220 @@ def test_scripted_scenario(client: Client, size: int):
           f"A={zones['az-a']['held_gib']} B={zones['az-b']['held_gib']}")
 
 
+def _fail_first_attempt_and_park(client: Client, drill: dict, target_zone: str) -> dict:
+    """Fail a drill's first create so it fails over/parks on its other zone."""
+    did = drill["drill_id"]
+    op_id = drill["attempts"][0]["create_op_id"]
+    st, _ = client.post(f"/control/create-ops/{op_id}/resolve",
+                        {"outcome": "failed", "error": "phase7 simulated create failure"})
+    assert st == 200, (st,)
+    d = wait_drill_status(client, did, "waiting_capacity", timeout=10)
+    check(f"drill {drill['name']} parks waiting for {target_zone}",
+          d["status"] == "waiting_capacity", f"status={d['status']}")
+    return d
+
+
+def test_event_driven_resume_small_vs_big(client: Client):
+    print("\n== Phase 7: event-driven resume — delete retry, small PVC resumes, big keeps waiting ==")
+    client.post("/control/reset")
+    # Works on both 30/30 (spawn) and 20/20 (compose) capacities.
+    zones = zone_map(client)
+    cap = zones["az-a"]["capacity_gib"]
+    anchor_size = cap - 10          # keeps 10 GiB permanently occupied
+    small_size, big_size = 8, 15    # 8 fits 10 free; 15 never does
+    check("phase7 sizes fit the configured cap",
+          anchor_size + 10 == cap and big_size <= cap)
+
+    # Layout: az-a = holder(10, deleted later) + anchor(anchor_size, kept),
+    # i.e. completely full. az-b stays free as the waiter entry zone.
+    holder = client.post("/api/v1/drills", {
+        "name": "p7-holder", "zones": ["az-a"], "size_gib": 10,
+        "create_timeout_seconds": 30})[1]["drill"]
+    anchor = client.post("/api/v1/drills", {
+        "name": "p7-anchor", "zones": ["az-a"], "size_gib": anchor_size,
+        "create_timeout_seconds": 30})[1]["drill"]
+    for d in (holder, anchor):
+        op = d["attempts"][0]["create_op_id"]
+        st, _ = client.post(f"/control/create-ops/{op}/resolve", {"outcome": "created"})
+        assert st == 200
+        wait_drill_status(client, d["drill_id"], "bound")
+    check("az-a is completely full (holder 10 + anchor)",
+          zone_map(client)["az-a"]["held_gib"] == cap)
+
+    # Small and big drills enter via az-b, fail there, and park on full az-a.
+    small = client.post("/api/v1/drills", {
+        "name": "p7-small", "zones": ["az-b", "az-a"], "size_gib": small_size,
+        "create_timeout_seconds": 30})[1]["drill"]
+    big = client.post("/api/v1/drills", {
+        "name": "p7-big", "zones": ["az-b", "az-a"], "size_gib": big_size,
+        "create_timeout_seconds": 30})[1]["drill"]
+    check("small and big start in az-b",
+          small["attempts"][0]["zone"] == "az-b"
+          and big["attempts"][0]["zone"] == "az-b")
+    _fail_first_attempt_and_park(client, small, "az-a")
+    _fail_first_attempt_and_park(client, big, "az-a")
+    zm = zone_map(client)
+    check("both drills waiting_capacity; az-a still full, no timed re-selection",
+          zm["az-a"]["held_gib"] == cap and zm["az-b"]["held_gib"] == 0)
+
+    # Delete the holder: first delete result FAILS (capacity must stay held,
+    # neither waiter may wake), then the retried delete SUCCEEDS and returns
+    # exactly 10 GiB.
+    st, p = client.delete(f"/api/v1/drills/{holder['drill_id']}")
+    check("DELETE holder starts deletion", st == 200, f"{st} {p}")
+    dop1 = p["drill"]["attempts"][0]["delete_op_ids"][-1]
+    check("az-a capacity still held while delete is pending",
+          zone_map(client)["az-a"]["held_gib"] == cap)
+    st, _ = client.post(f"/control/delete-ops/{dop1}/resolve",
+                        {"outcome": "failed", "error": "phase7 DeleteVolume 500"})
+    check("first delete resolved failed", st == 200)
+
+    def retry_op(did: str) -> str:
+        def _new_op():
+            d = get_drill(client, did)
+            ops = d["attempts"][0]["delete_op_ids"]
+            return ops[-1] if len(ops) >= 2 else None
+        return wait_for(_new_op, timeout=10, what="retry delete op")
+
+    dop2 = retry_op(holder["drill_id"])
+    check("retry uses a NEW delete op and capacity remains held",
+          dop2 != dop1 and zone_map(client)["az-a"]["held_gib"] == cap)
+    # Give the event-driven waiters a moment: nothing was released, so they
+    # must still be parked (this would catch a polling/wake-on-failure bug).
+    time.sleep(0.4)
+    check("no waiter woken by the failed delete (small still waiting)",
+          get_drill(client, small["drill_id"])["status"] == "waiting_capacity")
+    check("no waiter woken by the failed delete (big still waiting)",
+          get_drill(client, big["drill_id"])["status"] == "waiting_capacity")
+
+    st, _ = client.post(f"/control/delete-ops/{dop2}/resolve", {"outcome": "deleted"})
+    check("retry delete resolved deleted", st == 200)
+    wait_drill_status(client, holder["drill_id"], "deleted", timeout=10)
+
+    # Small (8) fits the released balance (anchor anchor_size + 8 <= cap);
+    # big (15) does not (10 free < 15) and must remain waiting.
+    small_d = wait_drill_status(client, small["drill_id"],
+                                {"provisioning", "bound"}, timeout=10)
+    check("SMALL drill resumed in az-a from the capacity-release event",
+          len(small_d["attempts"]) == 2
+          and small_d["attempts"][1]["zone"] == "az-a"
+          and small_d["attempts"][1]["reason"] == "capacity_freed",
+          f"attempts={small_d['attempts']}")
+    time.sleep(0.3)  # big must not be resumed by the same release
+    big_d = get_drill(client, big["drill_id"])
+    check("BIG drill keeps waiting: released balance cannot fit its PVC",
+          big_d["status"] == "waiting_capacity"
+          and len(big_d["attempts"]) == 1,
+          f"status={big_d['status']} attempts={len(big_d['attempts'])}")
+    zm = zone_map(client)
+    check("az-a holds anchor + small reservation (no over-allocation)",
+          zm["az-a"]["held_gib"] == anchor_size + small_size,
+          f"held={zm['az-a']['held_gib']}")
+
+    # Finish small's create -> bound; then delete the anchor too. That frees
+    # anchor_size more, so the big PVC finally fits.
+    sop = small_d["attempts"][1]["create_op_id"]
+    st, _ = client.post(f"/control/create-ops/{sop}/resolve", {"outcome": "created"})
+    assert st == 200
+    wait_drill_status(client, small["drill_id"], "bound")
+    st, p = client.delete(f"/api/v1/drills/{anchor['drill_id']}")
+    dop3 = p["drill"]["attempts"][0]["delete_op_ids"][-1]
+    st, _ = client.post(f"/control/delete-ops/{dop3}/resolve", {"outcome": "deleted"})
+    assert st == 200
+    wait_drill_status(client, anchor["drill_id"], "deleted", timeout=10)
+    big_d = wait_drill_status(client, big["drill_id"],
+                              {"provisioning", "bound"}, timeout=10)
+    check("BIG drill resumes only after enough cumulative capacity is returned",
+          len(big_d["attempts"]) == 2 and big_d["attempts"][1]["zone"] == "az-a",
+          f"attempts={big_d['attempts']}")
+    zm = zone_map(client)
+    check("final ledger: small bound + big reserved, cap respected",
+          zm["az-a"]["held_gib"] == small_size + big_size <= cap,
+          f"held={zm['az-a']['held_gib']}")
+    # Clean up big so later phases start clean.
+    bop = big_d["attempts"][1]["create_op_id"]
+    client.post(f"/control/create-ops/{bop}/resolve", {"outcome": "created"})
+    wait_drill_status(client, big["drill_id"], "bound")
+
+
+def test_one_release_many_resumes_and_reset(client: Client):
+    print("\n== Phase 8: one release resumes many waiters; reset invalidates old waiters ==")
+    client.post("/control/reset")
+    zones = zone_map(client)
+    cap = zones["az-a"]["capacity_gib"]
+    n = cap // 10  # 30 -> 3 waiters, 20 -> 2 waiters
+
+    # A full-zone occupant that will be deleted in one shot.
+    occ = client.post("/api/v1/drills", {
+        "name": "p8-occ", "zones": ["az-a"], "size_gib": cap,
+        "create_timeout_seconds": 30})[1]["drill"]
+    st, _ = client.post(
+        f"/control/create-ops/{occ['attempts'][0]['create_op_id']}/resolve",
+        {"outcome": "created"})
+    assert st == 200
+    wait_drill_status(client, occ["drill_id"], "bound")
+
+    waiters = []
+    for i in range(n):
+        d = client.post("/api/v1/drills", {
+            "name": f"p8-w{i}", "zones": ["az-b", "az-a"], "size_gib": 10,
+            "create_timeout_seconds": 30})[1]["drill"]
+        st, _ = client.post(
+            f"/control/create-ops/{d['attempts'][0]['create_op_id']}/resolve",
+            {"outcome": "failed"})
+        assert st == 200
+        wait_drill_status(client, d["drill_id"], "waiting_capacity")
+        waiters.append(d)
+    check(f"{n} waiters parked against the full az-a",
+          zone_map(client)["az-a"]["held_gib"] == cap)
+
+    # One delete -> one release event must resume ALL of them in sequence.
+    st, p = client.delete(f"/api/v1/drills/{occ['drill_id']}")
+    dop = p["drill"]["attempts"][0]["delete_op_ids"][-1]
+    st, _ = client.post(f"/control/delete-ops/{dop}/resolve", {"outcome": "deleted"})
+    assert st == 200
+    wait_drill_status(client, occ["drill_id"], "deleted")
+
+    def all_resumed():
+        ds = [get_drill(client, d["drill_id"]) for d in waiters]
+        return ds if all(d["status"] != "waiting_capacity" for d in ds) else None
+
+    resumed = wait_for(all_resumed, timeout=10, what="all waiters resumed")
+    check("single release resumed every waiter (each got an az-a capacity_freed attempt)",
+          all(len(d["attempts"]) == 2 and d["attempts"][1]["zone"] == "az-a"
+              for d in resumed), str([(d["name"], d["status"]) for d in resumed]))
+    check(f"az-a refilled exactly to {cap} with no over-allocation",
+          zone_map(client)["az-a"]["held_gib"] == cap)
+
+    # Reset staleness: a waiter existing before /control/reset must never be
+    # resumed by capacity released in the new generation.
+    stale = client.post("/api/v1/drills", {
+        "name": "p8-stale", "zones": ["az-b", "az-a"], "size_gib": 10,
+        "create_timeout_seconds": 30})[1]["drill"]
+    client.post(
+        f"/control/create-ops/{stale['attempts'][0]['create_op_id']}/resolve",
+        {"outcome": "failed"})
+    wait_drill_status(client, stale["drill_id"], "waiting_capacity")
+    client.post("/control/reset")
+    check("reset removed every drill and zeroed the ledgers",
+          zone_map(client)["az-a"]["held_gib"] == 0
+          and client.get("/api/v1/drills")[1]["drills"] == [])
+    # New generation: occupy then release az-a. The old waiter must not exist.
+    fresh = client.post("/api/v1/drills", {
+        "name": "p8-fresh", "zones": ["az-a"], "size_gib": 10,
+        "create_timeout_seconds": 30})[1]["drill"]
+    st, _ = client.post(
+        f"/control/create-ops/{fresh['attempts'][0]['create_op_id']}/resolve",
+        {"outcome": "failed"})
+    assert st == 200
+    time.sleep(0.3)
+    st, payload = client.get(f"/api/v1/drills/{stale['drill_id']}")
+    check("old-generation waiter cannot be read after reset (404)",
+          st == 404 and payload["error"]["code"] == "DRILL_NOT_FOUND", f"{st}")
+    check("new-generation release only affects new state (az-a free, no zombie drills)",
+          zone_map(client)["az-a"]["held_gib"] == 0)
+
+
 def test_policy_auto_mode_and_errors(client: Client, size: int):
     print("\n== Phase 5: automatic policy mode + error mappings ==")
     client.post("/control/reset")
@@ -553,6 +766,8 @@ def main() -> int:
         test_create_failure_failover(client, size)
         test_deletion_window_and_retry(client, size)
         test_scripted_scenario(client, size)
+        test_event_driven_resume_small_vs_big(client)
+        test_one_release_many_resumes_and_reset(client)
         test_policy_auto_mode_and_errors(client, size)
         client.post("/control/reset")
     except AssertionError as exc:

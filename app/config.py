@@ -56,7 +56,6 @@ class Settings:
     zone_capacities: dict[str, int]
     create_timeout_seconds: float
     delete_retry_delay_seconds: float
-    wait_poll_seconds: float
     auto_create_delay_seconds: float
     auto_delete_delay_seconds: float
     host: str
@@ -74,7 +73,6 @@ def load_settings() -> Settings:
         ),
         create_timeout_seconds=_float_env("CREATE_TIMEOUT_SECONDS", 2.0, 0.1),
         delete_retry_delay_seconds=_float_env("DELETE_RETRY_DELAY_SECONDS", 1.0, 0.0),
-        wait_poll_seconds=_float_env("WAIT_POLL_SECONDS", 0.5, 0.05),
         auto_create_delay_seconds=_float_env("AUTO_CREATE_DELAY_SECONDS", 0.2, 0.0),
         auto_delete_delay_seconds=_float_env("AUTO_DELETE_DELAY_SECONDS", 0.1, 0.0),
         host=os.getenv("HOST", "0.0.0.0"),
